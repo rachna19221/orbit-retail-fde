@@ -3,7 +3,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { createAiRouter } from './server/aiRoutes.ts';
+import { createApp } from './server/app.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,17 +12,7 @@ const PORT = Number(process.env.PORT ?? 3000);
 const isProd = process.env.NODE_ENV === 'production';
 
 async function startServer() {
-  const app = express();
-  app.disable('x-powered-by');
-  app.use(express.json({ limit: '64kb' }));
-
-  // Mount server-side Gemini & admin AI endpoints
-  app.use('/api', createAiRouter());
-
-  // Simple health check
-  app.get('/api/health', (_req, res) => {
-    res.status(200).json({ status: 'ok' });
-  });
+  const app = createApp();
 
   if (!isProd) {
     const vite = await createViteServer({
