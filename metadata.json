@@ -1,0 +1,8 @@
+{
+  "name": "Orbit Retail",
+  "description": "Customer support ticket portal and agent operations dashboard for Orbit Retail, built with local browser persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
