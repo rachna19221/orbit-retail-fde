@@ -1,29 +1,40 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   Download,
   RefreshCw,
   Search,
-  ChevronLeft,
-  ChevronRight,
 } from 'lucide-react';
 import {
   ALL_TICKET_CATEGORIES,
   ALL_TICKET_STATUSES,
   MEDIAN_FRT_BASELINE_HOURS,
-  STATUS_PRIORITY_ORDER,
 } from '../config/constants';
 import { useApp } from '../context/AppContext';
+import { useAuth } from '../context/AuthContext';
+import {
+  filterAdminQueueTickets,
+  isQueueTicketPendingOrUnclassified,
+  sortAdminQueueTickets,
+  type QueueClassificationStatusFilter,
+  type QueueClassificationSummary,
+  type QueuePriorityFilter,
+  type QueueReviewFilter,
+  type QueueSortOption,
+} from '../domain/adminQueue';
 import {
   calculateDashboardMetrics,
   formatDurationHours,
-  formatShortDate,
+  formatElapsedWaitingTime,
 } from '../domain/metrics';
 import type { Ticket, TicketCategory, TicketStatus } from '../types/models';
 import { TicketStatusLabel } from '../components/shared/StatusText';
 import { AdminViewTabs } from '../components/admin/AdminViewTabs';
-
-type SortOption = 'newest' | 'oldest' | 'updated' | 'status';
+import { PriorityBadge } from '../components/admin/PriorityBadge';
 
 function downloadFile(content: string, filename: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -37,7 +48,25 @@ function downloadFile(content: string, filename: string, mimeType: string) {
   URL.revokeObjectURL(url);
 }
 
+function formatAiStatusLabel(summary?: QueueClassificationSummary | null): string {
+  if (!summary) return 'Unclassified';
+  switch (summary.classificationStatus) {
+    case 'completed':
+      return 'Classified';
+    case 'overridden':
+      return 'Overridden';
+    case 'fallback':
+      return 'Fallback';
+    case 'failed':
+      return 'Failed';
+    case 'pending':
+    default:
+      return 'Pending';
+  }
+}
+
 export function AdminDashboardPage() {
+  const { session, isAdmin } = useAuth();
   const {
     tickets,
     loading,
@@ -48,65 +77,114 @@ export function AdminDashboardPage() {
     exportCsv,
   } = useApp();
 
+  const [classificationRows, setClassificationRows] = useState<QueueClassificationSummary[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<TicketCategory | 'All'>('All');
   const [statusFilter, setStatusFilter] = useState<TicketStatus | 'All'>('All');
-  const [sortBy, setSortBy] = useState<SortOption>('newest');
+  const [priorityFilter, setPriorityFilter] = useState<QueuePriorityFilter>('All');
+  const [classificationStatusFilter, setClassificationStatusFilter] =
+    useState<QueueClassificationStatusFilter>('All');
+  const [reviewFilter, setReviewFilter] = useState<QueueReviewFilter>('All');
+  const [sortBy, setSortBy] = useState<QueueSortOption>('priority');
   const [page, setPage] = useState(1);
-  const pageSize = 8;
+  const pageSize = 10;
 
   const [claimingId, setClaimingId] = useState<string | null>(null);
 
+  // Batch read-only classification metadata from DB — ZERO Gemini calls when loading queue.
+  const loadQueueClassifications = useCallback(async () => {
+    const token = session?.access_token;
+    if (!token || !isAdmin) return;
+    try {
+      const res = await fetch('/api/admin/ai/classifications', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        migrationPending: boolean;
+        items?: QueueClassificationSummary[];
+      };
+      if (Array.isArray(data.items)) {
+        setClassificationRows(data.items);
+      }
+    } catch {
+      // Non-fatal: queue still loads cleanly with Pending badges
+    }
+  }, [isAdmin, session?.access_token]);
+
+  useEffect(() => {
+    void loadQueueClassifications();
+  }, [loadQueueClassifications, tickets.length]);
+
+  const classificationMap = useMemo(() => {
+    const map = new Map<string, QueueClassificationSummary>();
+    for (const row of classificationRows) {
+      map.set(row.ticketId, row);
+    }
+    return map;
+  }, [classificationRows]);
+
   const metrics = useMemo(() => calculateDashboardMetrics(tickets), [tickets]);
 
-  const filteredTickets = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = tickets.filter((ticket) => {
-      if (categoryFilter !== 'All' && ticket.category !== categoryFilter) return false;
-      if (statusFilter !== 'All' && ticket.status !== statusFilter) return false;
-      if (q) {
-        const haystack = [
-          ticket.id,
-          ticket.customerName,
-          ticket.customerEmail,
-          ticket.orderId,
-          ticket.subject,
-          ticket.category,
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
+  const pendingOrUnclassifiedCount = useMemo(() => {
+    let count = 0;
+    for (const ticket of tickets) {
+      if (ticket.status === 'Resolved') continue;
+      if (isQueueTicketPendingOrUnclassified(classificationMap.get(ticket.id))) {
+        count += 1;
       }
-      return true;
-    });
+    }
+    return count;
+  }, [classificationMap, tickets]);
 
-    const sorted = [...list];
-    sorted.sort((a, b) => {
-      if (sortBy === 'oldest') return Date.parse(a.createdAt) - Date.parse(b.createdAt);
-      if (sortBy === 'updated') return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-      if (sortBy === 'status') {
-        const delta = STATUS_PRIORITY_ORDER[a.status] - STATUS_PRIORITY_ORDER[b.status];
-        return delta !== 0 ? delta : Date.parse(a.createdAt) - Date.parse(b.createdAt);
-      }
-      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  const filteredTickets = useMemo(() => {
+    const filtered = filterAdminQueueTickets(tickets, classificationMap, {
+      searchQuery,
+      categoryFilter,
+      statusFilter,
+      priorityFilter,
+      classificationStatusFilter,
+      reviewFilter,
     });
-    return sorted;
-  }, [categoryFilter, searchQuery, sortBy, statusFilter, tickets]);
+    return sortAdminQueueTickets(filtered, classificationMap, sortBy);
+  }, [
+    categoryFilter,
+    classificationMap,
+    classificationStatusFilter,
+    priorityFilter,
+    reviewFilter,
+    searchQuery,
+    sortBy,
+    statusFilter,
+    tickets,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(filteredTickets.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pagedTickets = filteredTickets.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const hasFilters = Boolean(
-    searchQuery.trim() || categoryFilter !== 'All' || statusFilter !== 'All'
+    searchQuery.trim() ||
+      categoryFilter !== 'All' ||
+      statusFilter !== 'All' ||
+      priorityFilter !== 'All' ||
+      classificationStatusFilter !== 'All' ||
+      reviewFilter !== 'All'
   );
 
   const clearFilters = () => {
     setSearchQuery('');
     setCategoryFilter('All');
     setStatusFilter('All');
-    setSortBy('newest');
+    setPriorityFilter('All');
+    setClassificationStatusFilter('All');
+    setReviewFilter('All');
+    setSortBy('priority');
     setPage(1);
+  };
+
+  const handleRefreshAll = async () => {
+    await Promise.all([refreshTickets(), loadQueueClassifications()]);
   };
 
   const handleQuickClaim = async (ticket: Ticket) => {
@@ -121,7 +199,7 @@ export function AdminDashboardPage() {
         description: 'Ready for your response.',
       });
     } else {
-      void refreshTickets();
+      void handleRefreshAll();
       pushToast({
         tone: result.error.code === 'VERSION_CONFLICT' ? 'warning' : 'error',
         title: result.error.code === 'VERSION_CONFLICT' ? 'Update conflict' : 'Could not claim ticket',
@@ -139,7 +217,7 @@ export function AdminDashboardPage() {
             Admin Ticket Queue
           </h1>
           <p className="mt-1.5 text-sm text-slate-600">
-            Review, respond to, and resolve customer support tickets across Orbit Retail.
+            Prioritized by urgency (P0–P3) with oldest unresolved tickets surfaced first.
           </p>
           <div className="mt-4">
             <AdminViewTabs />
@@ -165,7 +243,7 @@ export function AdminDashboardPage() {
           </button>
           <button
             type="button"
-            onClick={() => void refreshTickets()}
+            onClick={() => void handleRefreshAll()}
             className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-[#0B1F3A] hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
@@ -174,13 +252,19 @@ export function AdminDashboardPage() {
         </div>
       </div>
 
-      {/* 5 KPI Cards */}
-      <section aria-label="Queue metrics" className="mt-6 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+      {/* KPI Cards */}
+      <section aria-label="Queue metrics" className="mt-6 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
         {[
           { label: 'Total Tickets', value: loading ? '—' : String(metrics.total), sub: 'All accounts', tone: 'text-[#0B1F3A]' },
           { label: 'Open Tickets', value: loading ? '—' : String(metrics.open), sub: 'Awaiting review', tone: 'text-amber-700' },
           { label: 'In Progress', value: loading ? '—' : String(metrics.inProgress), sub: 'Active threads', tone: 'text-blue-700' },
           { label: 'Resolved Tickets', value: loading ? '—' : String(metrics.resolved), sub: 'Completed', tone: 'text-emerald-700' },
+          {
+            label: 'Pending AI',
+            value: loading ? '—' : String(pendingOrUnclassifiedCount),
+            sub: 'Unclassified open',
+            tone: pendingOrUnclassifiedCount > 0 ? 'text-orange-700' : 'text-slate-700',
+          },
           {
             label: 'Median First Response',
             value: loading ? '—' : formatDurationHours(metrics.medianFirstResponseHours),
@@ -199,9 +283,9 @@ export function AdminDashboardPage() {
       </section>
 
       {/* Filter Toolbar */}
-      <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4">
-        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
-          <div className="relative lg:col-span-2">
+      <section className="mt-6 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-6">
+          <div className="relative md:col-span-2 lg:col-span-2">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"
@@ -213,11 +297,46 @@ export function AdminDashboardPage() {
                 setSearchQuery(e.target.value);
                 setPage(1);
               }}
-              placeholder="Search Ticket ID, customer, email, Order ID, subject"
+              placeholder="Search Ticket ID, customer, Order ID, subject"
               aria-label="Search tickets"
               className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-[#0B1F3A] placeholder:text-slate-400 focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/25"
             />
           </div>
+
+          <select
+            aria-label="Filter by priority"
+            value={priorityFilter}
+            onChange={(e) => {
+              setPriorityFilter(e.target.value as QueuePriorityFilter);
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/25"
+          >
+            <option value="All">All Priorities</option>
+            <option value="P0">P0 — Critical</option>
+            <option value="P1">P1 — High</option>
+            <option value="P2">P2 — Medium</option>
+            <option value="P3">P3 — Low</option>
+            <option value="Pending">Pending / Unclassified</option>
+          </select>
+
+          <select
+            aria-label="Filter by classification status"
+            value={classificationStatusFilter}
+            onChange={(e) => {
+              setClassificationStatusFilter(e.target.value as QueueClassificationStatusFilter);
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/25"
+          >
+            <option value="All">All AI Statuses</option>
+            <option value="completed">Classified</option>
+            <option value="overridden">Overridden</option>
+            <option value="pending">Pending</option>
+            <option value="Unclassified">Unclassified</option>
+            <option value="fallback">Fallback</option>
+            <option value="failed">Failed</option>
+          </select>
 
           <select
             aria-label="Filter by category"
@@ -254,12 +373,42 @@ export function AdminDashboardPage() {
           </select>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
             <span className="tabular-nums">
               Showing <strong className="text-[#0B1F3A]">{filteredTickets.length}</strong> of{' '}
               <strong className="text-[#0B1F3A]">{tickets.length}</strong> tickets
             </span>
+
+            <select
+              aria-label="Filter by human review requirement"
+              value={reviewFilter}
+              onChange={(e) => {
+                setReviewFilter(e.target.value as QueueReviewFilter);
+                setPage(1);
+              }}
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none"
+            >
+              <option value="All">Review: All</option>
+              <option value="required">Review Required</option>
+              <option value="not_required">No Review Flag</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPriorityFilter(priorityFilter === 'Pending' ? 'All' : 'Pending');
+                setPage(1);
+              }}
+              className={`rounded-md border px-2.5 py-1 font-semibold tabular-nums transition-colors ${
+                priorityFilter === 'Pending'
+                  ? 'border-orange-300 bg-orange-50 text-orange-800'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              Pending / Unclassified ({pendingOrUnclassifiedCount})
+            </button>
+
             {hasFilters && (
               <button
                 type="button"
@@ -278,11 +427,12 @@ export function AdminDashboardPage() {
             <select
               id="sort-select"
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as SortOption)}
+              onChange={(e) => setSortBy(e.target.value as QueueSortOption)}
               className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none"
             >
-              <option value="newest">Newest First</option>
+              <option value="priority">Priority (P0–P3, Oldest First)</option>
               <option value="oldest">Oldest First (SLA Priority)</option>
+              <option value="newest">Newest First</option>
               <option value="updated">Recently Updated</option>
               <option value="status">Status Priority</option>
             </select>
@@ -323,45 +473,72 @@ export function AdminDashboardPage() {
             <table className="w-full text-left text-sm">
               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                 <tr>
-                  <th className="px-4 py-3 whitespace-nowrap">Ticket ID</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Priority</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Ticket</th>
                   <th className="px-4 py-3 whitespace-nowrap">Customer</th>
                   <th className="px-4 py-3 whitespace-nowrap">Category</th>
-                  <th className="px-4 py-3 whitespace-nowrap">Order ID</th>
                   <th className="px-4 py-3 whitespace-nowrap">Status</th>
-                  <th className="px-4 py-3 whitespace-nowrap">Created</th>
-                  <th className="px-4 py-3 whitespace-nowrap">Updated</th>
+                  <th className="px-4 py-3 whitespace-nowrap">AI Status</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Waiting</th>
                   <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {pagedTickets.map((ticket) => {
                   const canQuickClaim = ticket.status === 'Open';
+                  const summary = classificationMap.get(ticket.id) ?? null;
+                  const effectivePriority =
+                    summary?.adminOverridePriority ??
+                    summary?.effectivePriority ??
+                    summary?.aiPriority ??
+                    null;
+                  const waitingTime = formatElapsedWaitingTime(
+                    ticket.createdAt,
+                    ticket.status === 'Resolved' ? ticket.resolvedAt : null
+                  );
                   return (
                     <tr key={ticket.id} className="hover:bg-slate-50/80">
-                      <td className="px-4 py-3 font-mono text-xs font-semibold text-[#2563EB] whitespace-nowrap tabular-nums">
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <PriorityBadge priority={effectivePriority} />
+                          {summary?.reviewRequired && (
+                            <span
+                              title="Human review required"
+                              className="inline-flex items-center gap-0.5 text-[11px] font-medium text-amber-700"
+                            >
+                              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span className="sr-only">Review required</span>
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 max-w-[240px]">
                         <Link
                           to={`/admin/tickets/${encodeURIComponent(ticket.id)}`}
-                          className="hover:underline"
+                          className="font-mono text-xs font-semibold text-[#2563EB] hover:underline tabular-nums"
                         >
                           {ticket.id}
                         </Link>
+                        <div className="truncate text-xs text-slate-600">{ticket.subject}</div>
                       </td>
-                      <td className="px-4 py-3 max-w-[200px]">
+                      <td className="px-4 py-3 max-w-[180px]">
                         <div className="truncate text-[#0B1F3A] font-medium">{ticket.customerName}</div>
                         <div className="truncate text-xs text-slate-500">{ticket.customerEmail}</div>
                       </td>
-                      <td className="px-4 py-3 text-slate-700 whitespace-nowrap">{ticket.category}</td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-600 whitespace-nowrap tabular-nums">
-                        {ticket.orderId}
+                      <td className="px-4 py-3 text-xs text-slate-700 whitespace-nowrap">
+                        {summary?.adminOverrideCategory ?? ticket.category}
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
                         <TicketStatusLabel status={ticket.status} />
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap tabular-nums">
-                        {formatShortDate(ticket.createdAt)}
+                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                        {formatAiStatusLabel(summary)}
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap tabular-nums">
-                        {formatShortDate(ticket.updatedAt)}
+                      <td className="px-4 py-3 font-mono text-xs text-slate-600 whitespace-nowrap tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                          {waitingTime}
+                        </span>
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
@@ -418,13 +595,32 @@ export function AdminDashboardPage() {
         ) : (
           pagedTickets.map((ticket) => {
             const canQuickClaim = ticket.status === 'Open';
+            const summary = classificationMap.get(ticket.id) ?? null;
+            const effectivePriority =
+              summary?.adminOverridePriority ??
+              summary?.effectivePriority ??
+              summary?.aiPriority ??
+              null;
+            const waitingTime = formatElapsedWaitingTime(
+              ticket.createdAt,
+              ticket.status === 'Resolved' ? ticket.resolvedAt : null
+            );
             return (
               <div key={ticket.id} className="rounded-xl border border-slate-200 bg-white p-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <span className="font-mono text-xs font-semibold text-[#2563EB] tabular-nums">
-                      {ticket.id}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <PriorityBadge priority={effectivePriority} />
+                      <span className="font-mono text-xs font-semibold text-[#2563EB] tabular-nums">
+                        {ticket.id}
+                      </span>
+                      {summary?.reviewRequired && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                          <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                          Review
+                        </span>
+                      )}
+                    </div>
                     <p className="mt-1 text-sm font-semibold text-[#0B1F3A] truncate">
                       {ticket.subject}
                     </p>
@@ -432,11 +628,11 @@ export function AdminDashboardPage() {
                   <TicketStatusLabel status={ticket.status} />
                 </div>
                 <p className="mt-2 text-xs text-slate-600">
-                  {ticket.customerName} ({ticket.customerEmail}) · {ticket.category} ·{' '}
-                  <span className="font-mono">{ticket.orderId}</span>
+                  {ticket.customerName} · {summary?.adminOverrideCategory ?? ticket.category} ·{' '}
+                  {formatAiStatusLabel(summary)}
                 </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Updated {formatShortDate(ticket.updatedAt)}
+                <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+                  Waiting {waitingTime}
                 </p>
                 <div className="mt-3 flex items-center gap-2">
                   {canQuickClaim && (

@@ -1,26 +1,39 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   RefreshCw,
   Send,
   UserCheck,
 } from 'lucide-react';
 import { CATEGORY_META, FIELD_LIMITS } from '../config/constants';
 import { useApp } from '../context/AppContext';
-import { formatDateTime } from '../domain/metrics';
+import { useAuth } from '../context/AuthContext';
+import type { AiReplySuggestionRecord } from '../domain/aiReply';
+import { formatDateTime, formatElapsedWaitingTime } from '../domain/metrics';
 import { validateReplyBody } from '../domain/validation';
 import { readReplyDraft, saveReplyDraft } from '../storage/draftStorage';
 import type { Ticket } from '../types/models';
-import { AdminAiClassificationCard } from '../components/admin/AdminAiClassificationCard';
-import { OrderSummaryPanel } from '../components/shared/OrderSummaryPanel';
+import {
+  AdminAiClassificationSummaryCard,
+  AdminAiHistoryCard,
+  AdminAiOverrideCard,
+  AdminTechnicalMetadataCard,
+  useAdminTicketClassification,
+} from '../components/admin/AdminAiClassificationCard';
+import { AdminAiSuggestedReply } from '../components/admin/AdminAiSuggestedReply';
+import { OrderDetailsCard, RefundDetailsCard } from '../components/shared/OrderSummaryPanel';
 import { TicketStatusLabel } from '../components/shared/StatusText';
 import { ConfirmDialog } from '../components/shared/ConfirmDialog';
 
 export function AdminTicketDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const { session } = useAuth();
   const {
     tickets,
     claimTicket,
@@ -47,8 +60,22 @@ export function AdminTicketDetailPage() {
   const [busyAction, setBusyAction] = useState<'claim' | 'reply' | 'resolve' | null>(null);
   const [conflictTicket, setConflictTicket] = useState<Ticket | null>(null);
   const [confirmResolveOpen, setConfirmResolveOpen] = useState(false);
+  const [activityExpanded, setActivityExpanded] = useState(false);
+
+  // AI Suggested Reply state (never auto-sends or overwrites manual drafts without confirmation)
+  const [activeSuggestion, setActiveSuggestion] = useState<AiReplySuggestionRecord | null>(null);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    suggestion: AiReplySuggestionRecord;
+    mode: 'use' | 'edit';
+  } | null>(null);
+  const [appliedSuggestionMeta, setAppliedSuggestionMeta] = useState<{
+    text: string;
+    contextHash: string;
+  } | null>(null);
+  const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const liveTicket = liveFromContext ?? fetchedTicket;
+  const classificationState = useAdminTicketClassification(liveTicket?.id ?? decodedId);
 
   // Direct fetch when opening ticket detail via URL reload
   useEffect(() => {
@@ -95,9 +122,68 @@ export function AdminTicketDetailPage() {
     return () => window.clearTimeout(timer);
   }, [liveTicket, replyBody]);
 
+  const sendSuggestionAuditEvent = useCallback(
+    (eventType: 'accepted' | 'edited' | 'dismissed', contextHash: string) => {
+      const token = session?.access_token;
+      if (!token || !liveTicket) return;
+      void fetch(
+        `/api/admin/tickets/${encodeURIComponent(liveTicket.id)}/suggest-reply/event`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ eventType, contextHash }),
+        }
+      ).catch(() => {
+        // Non-blocking audit call; never disrupt agent workflow
+      });
+    },
+    [liveTicket, session?.access_token]
+  );
+
+  const applySuggestion = useCallback(
+    (suggestion: AiReplySuggestionRecord, mode: 'use' | 'edit') => {
+      setReplyBody(suggestion.suggestedReply);
+      setReplyError('');
+      setAppliedSuggestionMeta({
+        text: suggestion.suggestedReply,
+        contextHash: suggestion.contextHash,
+      });
+      if (liveTicket) {
+        saveReplyDraft(`admin:${liveTicket.id}`, suggestion.suggestedReply);
+      }
+      if (mode === 'edit') {
+        window.setTimeout(() => {
+          replyTextareaRef.current?.focus();
+        }, 0);
+      }
+      pushToast({
+        tone: 'info',
+        title: mode === 'edit' ? 'Draft ready to edit' : 'Suggested reply inserted',
+        description: 'Review carefully before sending to the customer.',
+      });
+    },
+    [liveTicket, pushToast]
+  );
+
+  const handleUseSuggestedReply = useCallback(
+    (suggestion: AiReplySuggestionRecord, mode: 'use' | 'edit') => {
+      const hasExistingDraft = replyBody.trim().length > 0;
+      const matchesSuggestion = replyBody.trim() === suggestion.suggestedReply.trim();
+      if (hasExistingDraft && !matchesSuggestion) {
+        setPendingOverwrite({ suggestion, mode });
+        return;
+      }
+      applySuggestion(suggestion, mode);
+    },
+    [applySuggestion, replyBody]
+  );
+
   if (fetching && !liveTicket) {
     return (
-      <div className="mx-auto max-w-5xl px-4 py-12">
+      <div className="mx-auto max-w-7xl px-4 py-12">
         <div className="space-y-4">
           <div className="h-28 animate-pulse rounded-xl border border-slate-200 bg-white" />
           <div className="h-72 animate-pulse rounded-xl border border-slate-200 bg-white" />
@@ -128,8 +214,14 @@ export function AdminTicketDetailPage() {
   const effectiveExpectedVersion = loadedVersion ?? liveTicket.version;
   const isStale = loadedVersion !== null && liveTicket.version !== loadedVersion;
   const showRefund =
-    CATEGORY_META[liveTicket.category].refundRelevant || Boolean(liveTicket.refundStatus);
+    CATEGORY_META[liveTicket.category].refundRelevant ||
+    Boolean(liveTicket.refundStatus) ||
+    Boolean(liveTicket.orderDetails?.refund);
   const isResolved = liveTicket.status === 'Resolved';
+  const elapsedWaiting = formatElapsedWaitingTime(
+    liveTicket.createdAt,
+    isResolved ? liveTicket.resolvedAt : null
+  );
 
   const handleSyncLatest = async () => {
     await refreshTickets();
@@ -169,6 +261,14 @@ export function AdminTicketDetailPage() {
     }
   };
 
+  const recordReplyUsageAudit = (sentBody: string) => {
+    if (!appliedSuggestionMeta) return;
+    const eventType =
+      sentBody.trim() === appliedSuggestionMeta.text.trim() ? 'accepted' : 'edited';
+    sendSuggestionAuditEvent(eventType, appliedSuggestionMeta.contextHash);
+    setAppliedSuggestionMeta(null);
+  };
+
   const handleReply = async () => {
     const check = validateReplyBody(replyBody);
     if (!check.valid) {
@@ -177,10 +277,12 @@ export function AdminTicketDetailPage() {
     }
     setReplyError('');
     setBusyAction('reply');
-    const result = await replyToTicket(liveTicket.id, replyBody, effectiveExpectedVersion);
+    const submittedBody = replyBody;
+    const result = await replyToTicket(liveTicket.id, submittedBody, effectiveExpectedVersion);
     setBusyAction(null);
 
     if (result.ok) {
+      recordReplyUsageAudit(submittedBody);
       setFetchedTicket(result.data);
       setLoadedVersion(result.data.version);
       setReplyBody('');
@@ -212,10 +314,12 @@ export function AdminTicketDetailPage() {
     }
     setReplyError('');
     setBusyAction('resolve');
-    const result = await resolveTicket(liveTicket.id, replyBody, effectiveExpectedVersion);
+    const submittedBody = replyBody;
+    const result = await resolveTicket(liveTicket.id, submittedBody, effectiveExpectedVersion);
     setBusyAction(null);
 
     if (result.ok) {
+      recordReplyUsageAudit(submittedBody);
       setFetchedTicket(result.data);
       setLoadedVersion(result.data.version);
       setReplyBody('');
@@ -248,8 +352,10 @@ export function AdminTicketDetailPage() {
     setConfirmResolveOpen(true);
   };
 
+  const suggestionContextKey = `${liveTicket.version}:${liveTicket.messages.length}:${liveTicket.status}:${liveTicket.orderDetails?.deliveryStatus ?? ''}:${liveTicket.refundStatus ?? ''}`;
+
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <Link
           to="/admin"
@@ -273,7 +379,7 @@ export function AdminTicketDetailPage() {
       {(isStale || conflictTicket) && (
         <div
           role="alert"
-          className="mt-5 flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between"
+          className="mt-4 flex flex-col gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between"
         >
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
@@ -295,52 +401,68 @@ export function AdminTicketDetailPage() {
         </div>
       )}
 
-      {/* Header Card */}
-      <div className="mt-5 rounded-xl border border-slate-200 bg-white p-6">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-              <span className="font-mono font-semibold text-[#2563EB] tabular-nums">
-                {liveTicket.id}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{liveTicket.category}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">v{liveTicket.version}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                Customer: <strong className="text-[#0B1F3A]">{liveTicket.customerName}</strong> (
-                {liveTicket.customerEmail})
-              </span>
+      {/* Responsive 65% / 35% Two-Column Layout */}
+      <div className="mt-5 grid gap-6 lg:grid-cols-[minmax(0,1.85fr)_minmax(0,1fr)] lg:items-start">
+        {/* LEFT PANEL — 65% */}
+        <div className="min-w-0 space-y-5">
+          {/* Ticket Summary Header */}
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                  <span className="font-mono font-semibold text-[#2563EB] tabular-nums">
+                    {liveTicket.id}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{liveTicket.category}</span>
+                </div>
+                <h1 className="mt-1.5 text-2xl font-bold tracking-tight text-[#0B1F3A]">
+                  {liveTicket.subject}
+                </h1>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <TicketStatusLabel status={liveTicket.status} />
+                {liveTicket.status === 'Open' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClaim()}
+                    disabled={busyAction !== null}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{busyAction === 'claim' ? 'Starting…' : 'Start Review'}</span>
+                  </button>
+                )}
+              </div>
             </div>
-            <h1 className="mt-2 text-2xl font-bold tracking-tight text-[#0B1F3A]">
-              {liveTicket.subject}
-            </h1>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
-            <TicketStatusLabel status={liveTicket.status} />
-            {liveTicket.status === 'Open' && (
-              <button
-                type="button"
-                onClick={() => void handleClaim()}
-                disabled={busyAction !== null}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 whitespace-nowrap"
-              >
-                <UserCheck className="h-4 w-4" aria-hidden="true" />
-                <span>{busyAction === 'claim' ? 'Starting…' : 'Start Review'}</span>
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
+            <div className="mt-4 grid gap-3 border-t border-slate-100 pt-4 text-xs sm:grid-cols-3">
+              <div>
+                <p className="text-slate-500">Customer</p>
+                <p className="mt-0.5 font-semibold text-[#0B1F3A]">{liveTicket.customerName}</p>
+                <p className="text-slate-600 break-all">{liveTicket.customerEmail}</p>
+              </div>
+              <div>
+                <p className="text-slate-500">Created</p>
+                <p className="mt-0.5 font-mono text-[#0B1F3A] tabular-nums">
+                  {formatDateTime(liveTicket.createdAt)}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">{isResolved ? 'Time to Resolution' : 'Waiting Time'}</p>
+                <p className="mt-0.5 inline-flex items-center gap-1.5 font-mono font-semibold text-[#0B1F3A] tabular-nums">
+                  <Clock className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <span>{elapsedWaiting}</span>
+                </p>
+              </div>
+            </div>
+          </section>
 
-      <div className="mt-6 grid gap-6 lg:grid-cols-3 lg:items-start">
-        <div className="lg:col-span-2 space-y-6">
           {/* Conversation History */}
           <section className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-base font-semibold text-[#0B1F3A]">Conversation History</h2>
-            <div className="mt-5 space-y-5 divide-y divide-slate-100">
+            <div className="mt-4 space-y-5 divide-y divide-slate-100">
               {liveTicket.messages.map((msg, idx) => (
                 <article key={msg.id} className={idx === 0 ? '' : 'pt-5'}>
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -348,7 +470,9 @@ export function AdminTicketDetailPage() {
                       <span className="font-semibold text-[#0B1F3A]">{msg.authorName}</span>
                       <span
                         className={`text-xs ${
-                          msg.authorRole === 'agent' ? 'text-[#2563EB] font-medium' : 'text-slate-500'
+                          msg.authorRole === 'agent'
+                            ? 'text-[#2563EB] font-medium'
+                            : 'text-slate-500'
                         }`}
                       >
                         {msg.authorRole === 'agent' ? 'Admin' : 'Customer'}
@@ -366,7 +490,7 @@ export function AdminTicketDetailPage() {
             </div>
           </section>
 
-          {/* Reply & Resolve Composer */}
+          {/* AI Suggested Reply + Editable Response Composer */}
           <section className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-base font-semibold text-[#0B1F3A]">
               {isResolved ? 'Resolution Summary' : 'Respond to Customer'}
@@ -378,16 +502,27 @@ export function AdminTicketDetailPage() {
                 <div>
                   <p className="font-semibold">Ticket already resolved</p>
                   <p className="mt-1 text-xs text-emerald-800 tabular-nums">
-                    Resolved on {formatDateTime(liveTicket.resolvedAt)}. Resolved tickets are read-only for both admin and customer.
+                    Resolved on {formatDateTime(liveTicket.resolvedAt)}. Resolved tickets are
+                    read-only for both admin and customer.
                   </p>
                 </div>
               </div>
             ) : (
               <div className="mt-4">
+                <AdminAiSuggestedReply
+                  ticketId={liveTicket.id}
+                  ticketStatus={liveTicket.status}
+                  contextKey={suggestionContextKey}
+                  onUseReply={handleUseSuggestedReply}
+                  onSuggestionLoaded={setActiveSuggestion}
+                  onAuditEvent={sendSuggestionAuditEvent}
+                />
+
                 <label htmlFor="admin-reply" className="block text-sm font-medium text-[#0B1F3A]">
                   Customer-visible response
                 </label>
                 <textarea
+                  ref={replyTextareaRef}
                   id="admin-reply"
                   rows={5}
                   value={replyBody}
@@ -416,7 +551,9 @@ export function AdminTicketDetailPage() {
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">
                   <p className="text-xs text-slate-500">
                     Responding as <strong className="text-[#0B1F3A]">Orbit Retail Support</strong>
-                    {liveTicket.status === 'Open' ? ' (first reply moves ticket to In Progress)' : ''}
+                    {liveTicket.status === 'Open'
+                      ? ' (first reply moves ticket to In Progress)'
+                      : ''}
                   </p>
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
@@ -448,88 +585,99 @@ export function AdminTicketDetailPage() {
             )}
           </section>
 
-          {/* Activity History */}
-          <section className="rounded-xl border border-slate-200 bg-white p-6">
-            <h2 className="text-base font-semibold text-[#0B1F3A]">Activity History</h2>
-            <ol className="mt-4 space-y-3 divide-y divide-slate-100 text-xs">
-              {liveTicket.activityHistory.map((evt, idx) => (
-                <li
-                  key={evt.id}
-                  className={
-                    idx === 0
-                      ? 'flex items-baseline justify-between gap-4'
-                      : 'flex items-baseline justify-between gap-4 pt-3'
-                  }
-                >
-                  <span className="text-slate-700">
-                    <strong className="text-[#0B1F3A]">{evt.summary}</strong>
-                    {evt.fromStatus && evt.toStatus && evt.fromStatus !== evt.toStatus
-                      ? ` (${evt.fromStatus} → ${evt.toStatus})`
-                      : ''}
-                  </span>
-                  <time className="font-mono text-slate-500 whitespace-nowrap tabular-nums">
-                    {formatDateTime(evt.timestamp)}
-                  </time>
-                </li>
-              ))}
-            </ol>
+          {/* Collapsible Activity History */}
+          <section className="rounded-xl border border-slate-200 bg-white p-5">
+            <button
+              type="button"
+              onClick={() => setActivityExpanded((prev) => !prev)}
+              aria-expanded={activityExpanded}
+              className="flex w-full items-center justify-between text-left"
+            >
+              <h2 className="text-sm font-semibold text-[#0B1F3A]">
+                Activity History ({liveTicket.activityHistory.length})
+              </h2>
+              {activityExpanded ? (
+                <ChevronUp className="h-4 w-4 text-slate-500" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-4 w-4 text-slate-500" aria-hidden="true" />
+              )}
+            </button>
+
+            {activityExpanded && (
+              <ol className="mt-4 space-y-3 divide-y divide-slate-100 border-t border-slate-100 pt-3 text-xs">
+                {liveTicket.activityHistory.map((evt, idx) => (
+                  <li
+                    key={evt.id}
+                    className={
+                      idx === 0
+                        ? 'flex items-baseline justify-between gap-4'
+                        : 'flex items-baseline justify-between gap-4 pt-3'
+                    }
+                  >
+                    <span className="text-slate-700">
+                      <strong className="text-[#0B1F3A]">{evt.summary}</strong>
+                      {evt.fromStatus && evt.toStatus && evt.fromStatus !== evt.toStatus
+                        ? ` (${evt.fromStatus} → ${evt.toStatus})`
+                        : ''}
+                    </span>
+                    <time className="font-mono text-slate-500 whitespace-nowrap tabular-nums">
+                      {formatDateTime(evt.timestamp)}
+                    </time>
+                  </li>
+                ))}
+              </ol>
+            )}
           </section>
         </div>
 
-        {/* Right Context Rail */}
-        <aside className="space-y-5">
-          <AdminAiClassificationCard ticketId={liveTicket.id} />
+        {/* RIGHT PANEL — 35% (Exact required order) */}
+        <aside className="min-w-0 space-y-5">
+          {/* 1. AI Classification & Priority */}
+          <AdminAiClassificationSummaryCard state={classificationState} />
 
-          <div className="rounded-xl border border-slate-200 bg-white p-5">
-            <h2 className="text-sm font-semibold text-[#0B1F3A]">Record Metadata</h2>
-            <dl className="mt-4 space-y-3 text-xs">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-500">Created</dt>
-                <dd className="font-mono text-[#0B1F3A] tabular-nums">
-                  {formatDateTime(liveTicket.createdAt)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-500">Last Updated</dt>
-                <dd className="font-mono text-[#0B1F3A] tabular-nums">
-                  {formatDateTime(liveTicket.updatedAt)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-500">First Response</dt>
-                <dd className="font-mono text-[#0B1F3A] tabular-nums">
-                  {formatDateTime(liveTicket.firstResponseAt)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-500">Resolved At</dt>
-                <dd className="font-mono text-[#0B1F3A] tabular-nums">
-                  {formatDateTime(liveTicket.resolvedAt)}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-500">Record Version</dt>
-                <dd className="font-mono font-semibold text-[#0B1F3A] tabular-nums">
-                  v{liveTicket.version}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-slate-500">Customer Ref</dt>
-                <dd className="font-mono text-slate-700 truncate max-w-[150px]">
-                  {liveTicket.customerId}
-                </dd>
-              </div>
-            </dl>
-          </div>
-
-          <OrderSummaryPanel
+          {/* 2. Order Details */}
+          <OrderDetailsCard
             orderId={liveTicket.orderId}
             orderDetails={liveTicket.orderDetails}
-            showRefund={showRefund}
-            refundStatusOverride={liveTicket.refundStatus}
+          />
+
+          {/* 3. Refund Details (when applicable) */}
+          {showRefund && (
+            <RefundDetailsCard
+              orderDetails={liveTicket.orderDetails}
+              refundStatusOverride={liveTicket.refundStatus}
+            />
+          )}
+
+          {/* 4. Admin Override */}
+          <AdminAiOverrideCard state={classificationState} />
+
+          {/* 5. Classification History */}
+          <AdminAiHistoryCard state={classificationState} />
+
+          {/* 6. Technical Metadata (collapsed by default) */}
+          <AdminTechnicalMetadataCard
+            ticket={liveTicket}
+            classification={classificationState.classification}
+            suggestion={activeSuggestion}
           />
         </aside>
       </div>
+
+      {/* Confirm overwrite when draft already exists */}
+      <ConfirmDialog
+        open={pendingOverwrite !== null}
+        title="Replace existing draft?"
+        description="You already have text in the response box. Replacing it with the AI suggested reply will discard your current draft."
+        confirmLabel="Replace Draft"
+        onConfirm={() => {
+          if (pendingOverwrite) {
+            applySuggestion(pendingOverwrite.suggestion, pendingOverwrite.mode);
+          }
+          setPendingOverwrite(null);
+        }}
+        onCancel={() => setPendingOverwrite(null)}
+      />
 
       <ConfirmDialog
         open={confirmResolveOpen}

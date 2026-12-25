@@ -347,3 +347,27 @@ export function formatRelativeAge(iso: string, nowMs: number = Date.now()): stri
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
 }
+
+export function formatElapsedWaitingTime(
+  createdAtIso: string,
+  endIso?: string | null,
+  nowMs: number = Date.now()
+): string {
+  const startMs = Date.parse(createdAtIso);
+  if (Number.isNaN(startMs)) return '—';
+  const targetMs = endIso ? Date.parse(endIso) : nowMs;
+  const resolvedEndMs = Number.isNaN(targetMs) ? nowMs : targetMs;
+  const diffMs = Math.max(0, resolvedEndMs - startMs);
+  const totalMins = Math.floor(diffMs / 60_000);
+  if (totalMins < 1) return '<1m';
+  if (totalMins < 60) return `${totalMins}m`;
+  const totalHours = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}h ${remMins}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+

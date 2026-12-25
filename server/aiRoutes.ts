@@ -14,6 +14,16 @@ import {
   evaluatePriorityDecision,
   type PriorityDecisionResult,
 } from '../src/domain/priorityEngine.ts';
+import {
+  AI_REPLY_FRIENDLY_ERROR,
+  AI_REPLY_MODEL,
+  AI_REPLY_PROMPT_VERSION,
+  type AiReplyAuditEventType,
+  type AiReplySuggestionRecord,
+  type ReplySuggestionStatus,
+  type VerifiedReplyFacts,
+} from '../src/domain/aiReply.ts';
+import { formatCurrency, formatShortDate } from '../src/domain/metrics.ts';
 import type { TicketCategory } from '../src/types/models.ts';
 import { loadTicketBusinessContext, type AuthoritativeTicketRow } from './businessContext.ts';
 import {
@@ -22,6 +32,12 @@ import {
   GeminiTicketClassifier,
   type ServerClassificationResult,
 } from './geminiClassifier.ts';
+import {
+  computeReplyContextHash,
+  defaultGeminiReplyGenerator,
+  GeminiReplyGenerator,
+  type ReplyGenerationInput,
+} from './geminiReplyGenerator.ts';
 import { createUserRateLimiter, type UserRateLimiter } from './rateLimiter.ts';
 import {
   createAuthedSupabaseClient,
@@ -31,6 +47,7 @@ import {
 
 export interface AiRoutesDependencies {
   classifier?: GeminiTicketClassifier;
+  replyGenerator?: GeminiReplyGenerator;
   verifyCaller?: typeof verifySupabaseCaller;
   getAuthedClient?: typeof createAuthedSupabaseClient;
   rateLimiter?: UserRateLimiter;
@@ -132,9 +149,39 @@ function mapHistoryRow(row: Record<string, unknown>): TicketClassificationHistor
   };
 }
 
+function mapReplySuggestionRow(row: Record<string, unknown>): AiReplySuggestionRecord {
+  const missingRaw = row.missing_information;
+  const missingInformation = Array.isArray(missingRaw)
+    ? missingRaw.filter((item): item is string => typeof item === 'string')
+    : [];
+
+  return {
+    ticketId: String(row.ticket_id),
+    contextHash: String(row.context_hash ?? ''),
+    suggestedReply: String(row.suggested_reply ?? ''),
+    requiresHumanReview: Boolean(row.requires_human_review),
+    missingInformation,
+    recommendedNextAction: String(row.recommended_next_action ?? ''),
+    status: (row.status as ReplySuggestionStatus) ?? 'active',
+    modelName: String(row.model_name ?? AI_REPLY_MODEL),
+    responseModel: typeof row.response_model === 'string' ? row.response_model : null,
+    promptVersion: String(row.prompt_version ?? AI_REPLY_PROMPT_VERSION),
+    latencyMs: typeof row.latency_ms === 'number' ? row.latency_ms : null,
+    inputTokens: typeof row.input_tokens === 'number' ? row.input_tokens : null,
+    outputTokens: typeof row.output_tokens === 'number' ? row.output_tokens : null,
+    retryCount: typeof row.retry_count === 'number' ? row.retry_count : 0,
+    errorCode: typeof row.error_code === 'string' ? row.error_code : null,
+    suggestionVersion:
+      typeof row.suggestion_version === 'number' ? row.suggestion_version : 1,
+    generatedAt: String(row.generated_at ?? new Date().toISOString()),
+    updatedAt: String(row.updated_at ?? new Date().toISOString()),
+  };
+}
+
 export function createAiRouter(deps: AiRoutesDependencies = {}) {
   const router = express.Router();
   const classifier = deps.classifier ?? defaultGeminiClassifier;
+  const replyGenerator = deps.replyGenerator ?? defaultGeminiReplyGenerator;
   const verifyCaller = deps.verifyCaller ?? verifySupabaseCaller;
   const getAuthedClient = deps.getAuthedClient ?? createAuthedSupabaseClient;
   const rateLimiter = deps.rateLimiter ?? createUserRateLimiter();
@@ -1209,6 +1256,492 @@ export function createAiRouter(deps: AiRoutesDependencies = {}) {
           : null,
         history: (historyRes.data ?? []).map((row) => mapHistoryRow(row as Record<string, unknown>)),
       });
+    }
+  );
+
+  /**
+   * GET /api/admin/ai/classifications (Admin only)
+   * Lightweight batch lookup of persisted AI classification metadata for the queue.
+   * ZERO Gemini calls are made here.
+   */
+  router.get('/admin/ai/classifications', async (req: Request, res: Response) => {
+    const caller = await requireAdmin(req, res);
+    if (!caller) return;
+
+    const client = getAuthedClient(caller.accessToken);
+    if (!client) {
+      res.status(503).json({ error: 'Database unavailable.' });
+      return;
+    }
+
+    const { data, error } = await client
+      .from('ticket_classifications')
+      .select(
+        'ticket_id, ai_category, ai_priority, effective_priority, admin_override_category, admin_override_priority, classification_status, review_required, priority_reason_code, updated_at'
+      )
+      .order('updated_at', { ascending: false })
+      .limit(500);
+
+    if (isMissingTableError(error)) {
+      res.status(200).json({ migrationPending: true, items: [] });
+      return;
+    }
+    if (error) {
+      res.status(503).json({ error: 'Unable to load ticket classifications.' });
+      return;
+    }
+
+    const items = (data ?? []).map((raw) => {
+      const row = raw as Record<string, unknown>;
+      const aiPriority = (row.ai_priority as AiPriority | null) ?? null;
+      const overridePriority = (row.admin_override_priority as AiPriority | null) ?? null;
+      const storedEffective = (row.effective_priority as AiPriority | null) ?? null;
+      return {
+        ticketId: String(row.ticket_id),
+        aiCategory: (row.ai_category as TicketCategory | null) ?? null,
+        aiPriority,
+        effectivePriority: overridePriority ?? storedEffective ?? aiPriority,
+        adminOverrideCategory: (row.admin_override_category as TicketCategory | null) ?? null,
+        adminOverridePriority: overridePriority,
+        classificationStatus: String(row.classification_status ?? 'pending'),
+        reviewRequired: Boolean(row.review_required),
+        priorityReasonCode:
+          typeof row.priority_reason_code === 'string' ? row.priority_reason_code : null,
+        updatedAt: String(row.updated_at ?? ''),
+      };
+    });
+
+    res.status(200).json({ migrationPending: false, items });
+  });
+
+  /**
+   * POST /api/admin/tickets/:ticketId/suggest-reply (Admin only)
+   * Generates or returns a cached contextual AI reply suggestion for an unresolved ticket.
+   * Ignores all client-supplied ticket/order/refund/conversation/priority data.
+   * Never sends a reply, never resolves a ticket, and never updates first_response_at.
+   */
+  router.post(
+    '/admin/tickets/:ticketId/suggest-reply',
+    async (req: Request, res: Response) => {
+      const caller = await requireAdmin(req, res);
+      if (!caller) return;
+
+      const ticketId = decodeURIComponent(req.params.ticketId ?? '').trim();
+      if (!isValidTicketId(ticketId)) {
+        res.status(400).json({ error: 'Valid ticketId (ORB-YYYY-NNNNN+) is required.' });
+        return;
+      }
+
+      const forceRegenerate = Boolean(req.body?.forceRegenerate);
+      const client = getAuthedClient(caller.accessToken);
+      if (!client) {
+        res.status(503).json({
+          eligible: false,
+          reason: 'unavailable',
+          suggestion: null,
+          error: AI_REPLY_FRIENDLY_ERROR,
+        });
+        return;
+      }
+
+      // Fetch authoritative ticket record under admin JWT
+      const { data: ticketRow, error: ticketErr } = await client
+        .from('tickets')
+        .select(
+          'id, user_id, customer_name, category, status, subject, description, order_ref_id, order_id, refund_status, created_at, updated_at, version'
+        )
+        .eq('id', ticketId)
+        .maybeSingle();
+
+      if (ticketErr) {
+        res.status(503).json({
+          eligible: false,
+          reason: 'unavailable',
+          suggestion: null,
+          error: AI_REPLY_FRIENDLY_ERROR,
+        });
+        return;
+      }
+
+      if (!ticketRow) {
+        res.status(404).json({ error: 'Ticket not found.' });
+        return;
+      }
+
+      if (ticketRow.status === 'Resolved') {
+        res.status(409).json({
+          eligible: false,
+          reason: 'ticket_resolved',
+          suggestion: null,
+          error: 'AI reply suggestions are not generated for resolved tickets.',
+        });
+        return;
+      }
+
+      const rawOrderId =
+        typeof ticketRow.order_ref_id === 'string' && ticketRow.order_ref_id.trim()
+          ? ticketRow.order_ref_id.trim()
+          : typeof ticketRow.order_id === 'string' &&
+              ticketRow.order_id.trim() &&
+              ticketRow.order_id.trim() !== 'Not Applicable'
+            ? ticketRow.order_id.trim()
+            : null;
+
+      // Authoritative parallel reads from verified Supabase schema tables
+      const [messagesRes, activityRes, classRes, cachedRes, orderRes, refundRes] =
+        await Promise.all([
+          client
+            .from('ticket_messages')
+            .select('author_role, body, created_at')
+            .eq('ticket_id', ticketId)
+            .order('created_at', { ascending: true })
+            .limit(40),
+          client
+            .from('ticket_activity')
+            .select('type, summary, created_at')
+            .eq('ticket_id', ticketId)
+            .order('created_at', { ascending: false })
+            .limit(10),
+          client
+            .from('ticket_classifications')
+            .select('effective_priority, admin_override_priority, ai_priority')
+            .eq('ticket_id', ticketId)
+            .maybeSingle(),
+          client
+            .from('ticket_reply_suggestions')
+            .select('*')
+            .eq('ticket_id', ticketId)
+            .maybeSingle(),
+          rawOrderId
+            ? client
+                .from('orders')
+                .select('order_id, delivery_status, payment_status, currency, tracking_number')
+                .eq('order_id', rawOrderId)
+                .maybeSingle()
+            : Promise.resolve({ data: null, error: null }),
+          rawOrderId
+            ? client
+                .from('refunds')
+                .select('order_id, status, amount, expected_by')
+                .eq('order_id', rawOrderId)
+                .maybeSingle()
+            : Promise.resolve({ data: null, error: null }),
+        ]);
+
+      const migrationPending =
+        isMissingTableError(cachedRes.error) || isMissingFunctionError(cachedRes.error);
+      const existingCachedRow =
+        !cachedRes.error && cachedRes.data
+          ? (cachedRes.data as Record<string, unknown>)
+          : null;
+
+      const messages = ((messagesRes.data ?? []) as Array<Record<string, unknown>>).map((m) => ({
+        authorRole:
+          m.author_role === 'admin' || m.author_role === 'system'
+            ? (m.author_role as 'admin' | 'system')
+            : ('customer' as const),
+        body: typeof m.body === 'string' ? m.body : '',
+        createdAt: typeof m.created_at === 'string' ? m.created_at : '',
+      }));
+
+      const orderRow =
+        !orderRes.error && orderRes.data
+          ? (orderRes.data as Record<string, unknown>)
+          : null;
+      const refundRow =
+        !refundRes.error && refundRes.data
+          ? (refundRes.data as Record<string, unknown>)
+          : null;
+
+      const refundExpectedIso =
+        typeof refundRow?.expected_by === 'string' ? refundRow.expected_by : null;
+      const refundStatusValue =
+        typeof refundRow?.status === 'string'
+          ? refundRow.status
+          : typeof ticketRow.refund_status === 'string'
+            ? ticketRow.refund_status
+            : null;
+      const refundOverdue =
+        refundExpectedIso &&
+        refundStatusValue &&
+        refundStatusValue !== 'Completed' &&
+        refundStatusValue !== 'Rejected'
+          ? Date.now() > Date.parse(refundExpectedIso)
+          : null;
+
+      const currency =
+        typeof orderRow?.currency === 'string' && orderRow.currency.trim()
+          ? orderRow.currency.trim()
+          : 'USD';
+
+      const facts: VerifiedReplyFacts = {
+        customerName:
+          typeof ticketRow.customer_name === 'string' ? ticketRow.customer_name.trim() : null,
+        orderId: rawOrderId,
+        deliveryStatus:
+          typeof orderRow?.delivery_status === 'string' ? orderRow.delivery_status : null,
+        paymentStatus:
+          typeof orderRow?.payment_status === 'string' ? orderRow.payment_status : null,
+        trackingNumber:
+          typeof orderRow?.tracking_number === 'string' && orderRow.tracking_number.trim()
+            ? orderRow.tracking_number.trim()
+            : null,
+        refundStatus: refundStatusValue,
+        refundAmountFormatted:
+          typeof refundRow?.amount === 'number'
+            ? formatCurrency(refundRow.amount, currency)
+            : null,
+        refundExpectedDateFormatted: refundExpectedIso
+          ? formatShortDate(refundExpectedIso)
+          : null,
+        refundOverdue,
+      };
+
+      const latestActivityStamp =
+        !activityRes.error && Array.isArray(activityRes.data) && activityRes.data.length > 0
+          ? String((activityRes.data[0] as Record<string, unknown>).created_at ?? '')
+          : '';
+      const classRow =
+        !classRes.error && classRes.data
+          ? (classRes.data as Record<string, unknown>)
+          : null;
+
+      const genInput: ReplyGenerationInput = {
+        ticketId,
+        category: String(ticketRow.category ?? 'Others'),
+        status: String(ticketRow.status ?? 'Open'),
+        subject: String(ticketRow.subject ?? ''),
+        description: String(ticketRow.description ?? ''),
+        messages,
+        facts,
+        effectivePriority:
+          typeof classRow?.admin_override_priority === 'string'
+            ? classRow.admin_override_priority
+            : typeof classRow?.effective_priority === 'string'
+              ? classRow.effective_priority
+              : null,
+        contextVersionMarker: `${ticketRow.version ?? 1}:${latestActivityStamp}`,
+        forceRegenerate,
+      };
+
+      const contextHash = computeReplyContextHash(genInput);
+
+      // Return persistent DB cached suggestion if context matches and caller did not request regenerate
+      if (
+        !forceRegenerate &&
+        existingCachedRow &&
+        String(existingCachedRow.context_hash ?? '') === contextHash &&
+        String(existingCachedRow.prompt_version ?? '') === AI_REPLY_PROMPT_VERSION &&
+        String(existingCachedRow.status ?? '') !== 'invalidated'
+      ) {
+        res.status(200).json({
+          eligible: true,
+          migrationPending,
+          fromCache: true,
+          suggestion: mapReplySuggestionRow(existingCachedRow),
+        });
+        return;
+      }
+
+      // Return in-memory cache when DB table isn't available yet (or before regenerate)
+      if (!forceRegenerate) {
+        const memCached = replyGenerator.getCached(ticketId, contextHash);
+        if (memCached && memCached.ok && memCached.payload) {
+          res.status(200).json({
+            eligible: true,
+            migrationPending,
+            fromCache: true,
+            suggestion: {
+              ticketId,
+              contextHash: memCached.contextHash,
+              suggestedReply: memCached.payload.suggested_reply,
+              requiresHumanReview: memCached.payload.requires_human_review,
+              missingInformation: memCached.payload.missing_information,
+              recommendedNextAction: memCached.payload.recommended_next_action,
+              status: 'active',
+              modelName: memCached.configuredModel,
+              responseModel: memCached.responseModel,
+              promptVersion: memCached.promptVersion,
+              latencyMs: memCached.latencyMs,
+              inputTokens: memCached.inputTokens,
+              outputTokens: memCached.outputTokens,
+              retryCount: memCached.retryCount,
+              errorCode: null,
+              suggestionVersion:
+                typeof existingCachedRow?.suggestion_version === 'number'
+                  ? existingCachedRow.suggestion_version
+                  : 1,
+              generatedAt: memCached.generatedAt,
+              updatedAt: memCached.generatedAt,
+            },
+          });
+          return;
+        }
+      }
+
+      // Enforce per-user rate limiting BEFORE calling Gemini
+      const limit = rateLimiter.check(`suggest_reply:${caller.userId}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
+          eligible: true,
+          migrationPending,
+          suggestion: null,
+          errorCode: 'RATE_LIMITED',
+          error: AI_REPLY_FRIENDLY_ERROR,
+        });
+        return;
+      }
+
+      const generated = await replyGenerator.generate(genInput);
+      if (!generated.ok || !generated.payload) {
+        res.status(200).json({
+          eligible: true,
+          reason: 'unavailable',
+          migrationPending,
+          fromCache: false,
+          suggestion: null,
+          errorCode: generated.errorCode,
+          error: AI_REPLY_FRIENDLY_ERROR,
+        });
+        return;
+      }
+
+      const expectedSuggestionVersion =
+        typeof existingCachedRow?.suggestion_version === 'number'
+          ? existingCachedRow.suggestion_version
+          : null;
+      const eventType: 'generated' | 'regenerated' = forceRegenerate
+        ? 'regenerated'
+        : 'generated';
+
+      let savedVersion = expectedSuggestionVersion ? expectedSuggestionVersion + 1 : 1;
+      let savedGeneratedAt = generated.generatedAt;
+      let savedUpdatedAt = generated.generatedAt;
+      let rpcMigrationPending = migrationPending;
+
+      if (!migrationPending) {
+        const persistRes = await client.rpc('admin_record_reply_suggestion', {
+          p_ticket_id: ticketId,
+          p_context_hash: generated.contextHash,
+          p_suggested_reply: generated.payload.suggested_reply,
+          p_requires_human_review: generated.payload.requires_human_review,
+          p_missing_information: generated.payload.missing_information,
+          p_recommended_next_action: generated.payload.recommended_next_action,
+          p_model_name: generated.configuredModel,
+          p_response_model: generated.responseModel,
+          p_prompt_version: generated.promptVersion,
+          p_latency_ms: generated.latencyMs,
+          p_input_tokens: generated.inputTokens,
+          p_output_tokens: generated.outputTokens,
+          p_retry_count: generated.retryCount,
+          p_error_code: null,
+          p_event_type: eventType,
+          p_expected_version: expectedSuggestionVersion,
+        });
+
+        if (isMissingTableError(persistRes.error) || isMissingFunctionError(persistRes.error)) {
+          rpcMigrationPending = true;
+        } else if (!persistRes.error && persistRes.data && typeof persistRes.data === 'object') {
+          const dataObj = persistRes.data as Record<string, unknown>;
+          if (typeof dataObj.suggestion_version === 'number') {
+            savedVersion = dataObj.suggestion_version;
+          }
+          if (typeof dataObj.generated_at === 'string') {
+            savedGeneratedAt = dataObj.generated_at;
+          }
+          if (typeof dataObj.updated_at === 'string') {
+            savedUpdatedAt = dataObj.updated_at;
+          }
+        }
+      }
+
+      const suggestion: AiReplySuggestionRecord = {
+        ticketId,
+        contextHash: generated.contextHash,
+        suggestedReply: generated.payload.suggested_reply,
+        requiresHumanReview: generated.payload.requires_human_review,
+        missingInformation: generated.payload.missing_information,
+        recommendedNextAction: generated.payload.recommended_next_action,
+        status: 'active',
+        modelName: generated.configuredModel,
+        responseModel: generated.responseModel,
+        promptVersion: generated.promptVersion,
+        latencyMs: generated.latencyMs,
+        inputTokens: generated.inputTokens,
+        outputTokens: generated.outputTokens,
+        retryCount: generated.retryCount,
+        errorCode: null,
+        suggestionVersion: savedVersion,
+        generatedAt: savedGeneratedAt,
+        updatedAt: savedUpdatedAt,
+      };
+
+      res.status(200).json({
+        eligible: true,
+        migrationPending: rpcMigrationPending,
+        fromCache: generated.fromCache,
+        suggestion,
+      });
+    }
+  );
+
+  /**
+   * POST /api/admin/tickets/:ticketId/suggest-reply/event (Admin only)
+   * Records agent audit events: accepted | edited | dismissed.
+   */
+  router.post(
+    '/admin/tickets/:ticketId/suggest-reply/event',
+    async (req: Request, res: Response) => {
+      const caller = await requireAdmin(req, res);
+      if (!caller) return;
+
+      const ticketId = decodeURIComponent(req.params.ticketId ?? '').trim();
+      if (!isValidTicketId(ticketId)) {
+        res.status(400).json({ error: 'Valid ticketId (ORB-YYYY-NNNNN+) is required.' });
+        return;
+      }
+
+      const rawEvent =
+        typeof req.body?.eventType === 'string' ? req.body.eventType.trim() : '';
+      const allowedAuditEvents: readonly AiReplyAuditEventType[] = [
+        'accepted',
+        'edited',
+        'dismissed',
+      ];
+      if (!allowedAuditEvents.includes(rawEvent as AiReplyAuditEventType)) {
+        res.status(400).json({ error: 'eventType must be accepted, edited, or dismissed.' });
+        return;
+      }
+
+      const contextHash =
+        typeof req.body?.contextHash === 'string' && req.body.contextHash.trim()
+          ? req.body.contextHash.trim().slice(0, 128)
+          : null;
+
+      const client = getAuthedClient(caller.accessToken);
+      if (!client) {
+        res.status(503).json({ error: 'Database unavailable.' });
+        return;
+      }
+
+      const { error } = await client.rpc('admin_record_reply_suggestion_event', {
+        p_ticket_id: ticketId,
+        p_event_type: rawEvent,
+        p_context_hash: contextHash,
+      });
+
+      if (isMissingTableError(error) || isMissingFunctionError(error)) {
+        res.status(200).json({ ok: true, migrationPending: true });
+        return;
+      }
+
+      if (error) {
+        res.status(503).json({ error: 'Unable to record suggestion audit event.' });
+        return;
+      }
+
+      res.status(200).json({ ok: true, migrationPending: false, eventType: rawEvent });
     }
   );
 

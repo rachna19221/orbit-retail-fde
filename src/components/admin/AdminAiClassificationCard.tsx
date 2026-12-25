@@ -19,18 +19,34 @@ import {
   type TicketClassificationHistoryEntry,
   type TicketClassificationRecord,
 } from '../../domain/aiClassification';
+import type { AiReplySuggestionRecord } from '../../domain/aiReply';
 import {
   PRIORITY_REASON_LABELS,
   type PriorityReasonCode,
 } from '../../domain/priorityEngine';
 import { formatDateTime } from '../../domain/metrics';
-import type { TicketCategory } from '../../types/models';
+import type { Ticket, TicketCategory } from '../../types/models';
+import { PriorityBadge } from './PriorityBadge';
 
-interface AdminAiClassificationCardProps {
-  ticketId: string;
+export interface AdminTicketClassificationState {
+  isAdmin: boolean;
+  canRunActions: boolean;
+  loading: boolean;
+  migrationPending: boolean;
+  classification: TicketClassificationRecord | null;
+  history: TicketClassificationHistoryEntry[];
+  error: string | null;
+  overrideCategory: TicketCategory | '';
+  setOverrideCategory: (value: TicketCategory | '') => void;
+  overridePriority: AiPriority | '';
+  setOverridePriority: (value: AiPriority | '') => void;
+  retrying: boolean;
+  savingOverride: boolean;
+  handleRetry: () => Promise<void>;
+  handleSaveOverride: () => Promise<void>;
 }
 
-export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCardProps) {
+export function useAdminTicketClassification(ticketId: string): AdminTicketClassificationState {
   const { session, isAdmin } = useAuth();
   const { pushToast } = useApp();
 
@@ -44,7 +60,6 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
   const [overridePriority, setOverridePriority] = useState<AiPriority | ''>('');
   const [retrying, setRetrying] = useState(false);
   const [savingOverride, setSavingOverride] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
 
   const loadClassification = useCallback(async () => {
     const token = session?.access_token;
@@ -85,7 +100,7 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
     void loadClassification();
   }, [loadClassification]);
 
-  const handleRetry = async () => {
+  const handleRetry = useCallback(async () => {
     const token = session?.access_token;
     if (!token || retrying) return;
 
@@ -127,9 +142,9 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
     } finally {
       setRetrying(false);
     }
-  };
+  }, [pushToast, retrying, session?.access_token, ticketId]);
 
-  const handleSaveOverride = async () => {
+  const handleSaveOverride = useCallback(async () => {
     const token = session?.access_token;
     if (!token || savingOverride) return;
     if (!overrideCategory && !overridePriority) {
@@ -171,9 +186,36 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
     } finally {
       setSavingOverride(false);
     }
-  };
+  }, [overrideCategory, overridePriority, pushToast, savingOverride, session?.access_token, ticketId]);
 
-  if (!isAdmin) return null;
+  return {
+    isAdmin,
+    canRunActions: Boolean(session?.access_token),
+    loading,
+    migrationPending,
+    classification,
+    history,
+    error,
+    overrideCategory,
+    setOverrideCategory,
+    overridePriority,
+    setOverridePriority,
+    retrying,
+    savingOverride,
+    handleRetry,
+    handleSaveOverride,
+  };
+}
+
+export function AdminAiClassificationSummaryCard({
+  state,
+}: {
+  state: AdminTicketClassificationState;
+}) {
+  if (!state.isAdmin) return null;
+
+  const { classification, loading, migrationPending, error, retrying, canRunActions, handleRetry } =
+    state;
 
   const effectivePriority =
     classification?.adminOverridePriority ??
@@ -191,20 +233,20 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
       aria-labelledby="admin-ai-classification-heading"
       className="rounded-xl border border-slate-200 bg-white p-5"
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
         <div className="flex items-center gap-1.5">
           <Sparkles className="h-4 w-4 text-[#2563EB]" aria-hidden="true" />
           <h2
             id="admin-ai-classification-heading"
             className="text-sm font-semibold text-[#0B1F3A]"
           >
-            AI Classification (Admin)
+            AI Classification &amp; Priority
           </h2>
         </div>
         <button
           type="button"
           onClick={() => void handleRetry()}
-          disabled={retrying || !session?.access_token}
+          disabled={retrying || !canRunActions}
           className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#0B1F3A] hover:bg-slate-50 disabled:opacity-50"
         >
           {retrying ? (
@@ -221,8 +263,7 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
           <span>
             Database migration <code className="font-mono">supabase/002_ai_classification.sql</code>{' '}
-            is not installed yet. Run it in your Supabase SQL Editor to store predictions and
-            overrides.
+            is not installed yet. Run migrations in Supabase SQL Editor to store classifications.
           </span>
         </div>
       )}
@@ -236,17 +277,22 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
       {loading && !classification ? (
         <p className="mt-3 text-xs text-slate-500">Loading classification…</p>
       ) : classification ? (
-        <dl className="mt-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">AI Category</dt>
-            <dd className="font-medium text-[#0B1F3A]">{classification.aiCategory ?? '—'}</dd>
-          </div>
+        <dl className="mt-3.5 space-y-2.5 text-xs">
           <div className="flex items-center justify-between gap-3">
             <dt className="text-slate-500">Effective Priority</dt>
-            <dd className="font-mono font-semibold text-[#0B1F3A]">
-              {effectivePriority ? PRIORITY_LABELS[effectivePriority] : '—'}
+            <dd className="flex items-center gap-1.5">
+              <PriorityBadge priority={effectivePriority} showLabel />
               {classification.adminOverridePriority && (
-                <span className="ml-1.5 font-sans font-normal text-[#2563EB]">(Override)</span>
+                <span className="text-[11px] font-medium text-[#2563EB]">Override</span>
+              )}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">AI Category</dt>
+            <dd className="font-medium text-[#0B1F3A] text-right">
+              {classification.adminOverrideCategory ?? classification.aiCategory ?? '—'}
+              {classification.adminOverrideCategory && (
+                <span className="ml-1.5 text-[11px] font-medium text-[#2563EB]">(Override)</span>
               )}
             </dd>
           </div>
@@ -260,14 +306,6 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
             <div className="flex items-start justify-between gap-3">
               <dt className="text-slate-500 shrink-0">Reason</dt>
               <dd className="text-right text-slate-700">{reasonLabel}</dd>
-            </div>
-          )}
-          {classification.rulesVersion && (
-            <div className="flex items-center justify-between gap-3">
-              <dt className="text-slate-500">Rules / Review</dt>
-              <dd className="font-mono text-slate-700">
-                {classification.rulesVersion} · {classification.reviewRequired ? 'Review needed' : 'OK'}
-              </dd>
             </div>
           )}
           <div className="flex items-center justify-between gap-3">
@@ -286,31 +324,10 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
                   : 'Manual'}
             </dd>
           </div>
-          <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Model</dt>
-            <dd className="font-mono text-slate-700">
-              {classification.responseModel ?? classification.modelName}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Latency / Tokens</dt>
-            <dd className="font-mono text-slate-700 tabular-nums">
-              {classification.latencyMs !== null ? `${classification.latencyMs}ms` : '—'} ·{' '}
-              {classification.inputTokens ?? '—'}/{classification.outputTokens ?? '—'}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Retries / Error</dt>
-            <dd className="font-mono text-slate-700 tabular-nums">
-              {classification.retryCount} · {classification.errorCode ?? 'None'}
-            </dd>
-          </div>
-          {classification.adminOverrideCategory && (
-            <div className="flex items-center justify-between gap-3">
-              <dt className="text-slate-500">Override Category</dt>
-              <dd className="font-medium text-[#2563EB]">
-                {classification.adminOverrideCategory}
-              </dd>
+          {classification.reviewRequired && (
+            <div className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-amber-900">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+              <span className="font-medium">Human review flagged</span>
             </div>
           )}
         </dl>
@@ -322,105 +339,300 @@ export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCar
           </p>
         )
       )}
+    </section>
+  );
+}
 
-      {!migrationPending && (
-        <div className="mt-4 border-t border-slate-100 pt-4 space-y-2.5">
-          <p className="text-xs font-semibold text-[#0B1F3A]">Admin Override</p>
-          <div className="space-y-2">
-            <label className="block text-xs text-slate-600">
-              Category
-              <select
-                value={overrideCategory}
-                onChange={(e) => setOverrideCategory(e.target.value as TicketCategory | '')}
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20"
-              >
-                <option value="">No category override</option>
-                {ALLOWED_AI_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block text-xs text-slate-600">
-              Priority (Admin only)
-              <select
-                value={overridePriority}
-                onChange={(e) => setOverridePriority(e.target.value as AiPriority | '')}
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20"
-              >
-                <option value="">No priority override</option>
-                {ALLOWED_AI_PRIORITIES.map((pri) => (
-                  <option key={pri} value={pri}>
-                    {PRIORITY_LABELS[pri]}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleSaveOverride()}
-            disabled={savingOverride || (!overrideCategory && !overridePriority)}
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#102B52] disabled:opacity-50"
-          >
-            {savingOverride ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>Save Override</span>
-          </button>
-        </div>
-      )}
+export function AdminAiOverrideCard({
+  state,
+}: {
+  state: AdminTicketClassificationState;
+}) {
+  if (!state.isAdmin || state.migrationPending) return null;
 
-      {history.length > 0 && (
-        <div className="mt-4 border-t border-slate-100 pt-3">
-          <button
-            type="button"
-            onClick={() => setShowHistory((prev) => !prev)}
-            className="flex w-full items-center justify-between text-xs font-medium text-slate-600 hover:text-[#0B1F3A]"
+  const {
+    overrideCategory,
+    setOverrideCategory,
+    overridePriority,
+    setOverridePriority,
+    savingOverride,
+    handleSaveOverride,
+  } = state;
+
+  return (
+    <section
+      aria-labelledby="admin-override-heading"
+      className="rounded-xl border border-slate-200 bg-white p-5"
+    >
+      <h2 id="admin-override-heading" className="text-sm font-semibold text-[#0B1F3A]">
+        Admin Override
+      </h2>
+      <div className="mt-3 space-y-2.5">
+        <label className="block text-xs text-slate-600">
+          Category
+          <select
+            value={overrideCategory}
+            onChange={(e) => setOverrideCategory(e.target.value as TicketCategory | '')}
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20"
           >
-            <span>History ({history.length})</span>
-            {showHistory ? (
-              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-          </button>
-          {showHistory && (
-            <ul className="mt-2 space-y-2 divide-y divide-slate-100 text-[11px] text-slate-600">
-              {history.map((entry) => (
-                <li key={entry.id} className="pt-2 first:pt-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1 font-semibold capitalize text-[#0B1F3A]">
-                      {entry.eventType === 'classified' && (
-                        <CheckCircle2 className="h-3 w-3 text-emerald-600" aria-hidden="true" />
-                      )}
-                      {entry.eventType} ({entry.classificationSource})
-                    </span>
-                    <span className="font-mono text-slate-500 tabular-nums">
-                      {formatDateTime(entry.createdAt)}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 font-mono text-slate-700">
-                    {entry.overrideCategory ?? entry.aiCategory ?? '—'} ·{' '}
-                    AI: {entry.aiPriority ?? '—'}
-                    {entry.effectivePriority ? ` · Eff: ${entry.effectivePriority}` : ''}
-                    {entry.disposition ? ` · ${entry.disposition}` : ''}
-                    {entry.errorCode ? ` · ${entry.errorCode}` : ''}
-                  </p>
-                  {(entry.priorityReasonCode || entry.decisionReason) && (
-                    <p className="mt-0.5 text-slate-500">
-                      {entry.decisionReason ?? entry.priorityReasonCode}
-                    </p>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <option value="">No category override</option>
+            {ALLOWED_AI_CATEGORIES.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block text-xs text-slate-600">
+          Priority (Admin only)
+          <select
+            value={overridePriority}
+            onChange={(e) => setOverridePriority(e.target.value as AiPriority | '')}
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-[#0B1F3A] focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20"
+          >
+            <option value="">No priority override</option>
+            {ALLOWED_AI_PRIORITIES.map((pri) => (
+              <option key={pri} value={pri}>
+                {PRIORITY_LABELS[pri]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => void handleSaveOverride()}
+          disabled={savingOverride || (!overrideCategory && !overridePriority)}
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#102B52] disabled:opacity-50"
+        >
+          {savingOverride ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <Save className="h-3.5 w-3.5" aria-hidden="true" />
           )}
-        </div>
+          <span>Save Override</span>
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export function AdminAiHistoryCard({
+  state,
+}: {
+  state: AdminTicketClassificationState;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (!state.isAdmin) return null;
+
+  return (
+    <section
+      aria-labelledby="classification-history-heading"
+      className="rounded-xl border border-slate-200 bg-white p-5"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="flex w-full items-center justify-between text-left"
+      >
+        <h2 id="classification-history-heading" className="text-sm font-semibold text-[#0B1F3A]">
+          Classification History ({state.history.length})
+        </h2>
+        {expanded ? (
+          <ChevronUp className="h-4 w-4 text-slate-500" aria-hidden="true" />
+        ) : (
+          <ChevronDown className="h-4 w-4 text-slate-500" aria-hidden="true" />
+        )}
+      </button>
+
+      {expanded && (
+        state.history.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">No classification history recorded yet.</p>
+        ) : (
+          <ul className="mt-3 space-y-2.5 divide-y divide-slate-100 text-[11px] text-slate-600">
+            {state.history.map((entry) => (
+              <li key={entry.id} className="pt-2.5 first:pt-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 font-semibold capitalize text-[#0B1F3A]">
+                    {entry.eventType === 'classified' && (
+                      <CheckCircle2 className="h-3 w-3 text-emerald-600" aria-hidden="true" />
+                    )}
+                    {entry.eventType} ({entry.classificationSource})
+                  </span>
+                  <span className="font-mono text-slate-500 tabular-nums">
+                    {formatDateTime(entry.createdAt)}
+                  </span>
+                </div>
+                <p className="mt-0.5 font-mono text-slate-700">
+                  {entry.overrideCategory ?? entry.aiCategory ?? '—'} · AI:{' '}
+                  {entry.aiPriority ?? '—'}
+                  {entry.effectivePriority ? ` · Eff: ${entry.effectivePriority}` : ''}
+                  {entry.disposition ? ` · ${entry.disposition}` : ''}
+                  {entry.errorCode ? ` · ${entry.errorCode}` : ''}
+                </p>
+                {(entry.priorityReasonCode || entry.decisionReason) && (
+                  <p className="mt-0.5 text-slate-500">
+                    {entry.decisionReason ?? entry.priorityReasonCode}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )
       )}
     </section>
+  );
+}
+
+export function AdminTechnicalMetadataCard({
+  ticket,
+  classification,
+  suggestion,
+}: {
+  ticket: Ticket;
+  classification: TicketClassificationRecord | null;
+  suggestion?: AiReplySuggestionRecord | null;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <section
+      aria-labelledby="technical-metadata-heading"
+      className="rounded-xl border border-slate-200 bg-white p-5"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="flex w-full items-center justify-between text-left"
+      >
+        <h2 id="technical-metadata-heading" className="text-sm font-semibold text-[#0B1F3A]">
+          Technical Metadata
+        </h2>
+        {expanded ? (
+          <ChevronUp className="h-4 w-4 text-slate-500" aria-hidden="true" />
+        ) : (
+          <ChevronDown className="h-4 w-4 text-slate-500" aria-hidden="true" />
+        )}
+      </button>
+
+      {expanded && (
+        <dl className="mt-3.5 space-y-2.5 border-t border-slate-100 pt-3.5 text-xs">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">Ticket ID</dt>
+            <dd className="font-mono text-[#0B1F3A] tabular-nums">{ticket.id}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">Customer Ref</dt>
+            <dd className="font-mono text-slate-700 truncate max-w-[160px]">{ticket.customerId}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">Record Version</dt>
+            <dd className="font-mono font-semibold text-[#0B1F3A] tabular-nums">
+              v{ticket.version}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">Last Updated</dt>
+            <dd className="font-mono text-[#0B1F3A] tabular-nums">
+              {formatDateTime(ticket.updatedAt)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">First Response</dt>
+            <dd className="font-mono text-[#0B1F3A] tabular-nums">
+              {formatDateTime(ticket.firstResponseAt)}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">Resolved At</dt>
+            <dd className="font-mono text-[#0B1F3A] tabular-nums">
+              {formatDateTime(ticket.resolvedAt)}
+            </dd>
+          </div>
+          {classification && (
+            <>
+              <div className="border-t border-slate-100 pt-2.5 flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Classifier Model</dt>
+                <dd className="font-mono text-slate-700">
+                  {classification.responseModel ?? classification.modelName}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Classifier Tokens</dt>
+                <dd className="font-mono text-slate-700 tabular-nums">
+                  {classification.inputTokens ?? '—'} in / {classification.outputTokens ?? '—'} out
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Classifier Latency</dt>
+                <dd className="font-mono text-slate-700 tabular-nums">
+                  {classification.latencyMs !== null ? `${classification.latencyMs}ms` : '—'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Retries / Error</dt>
+                <dd className="font-mono text-slate-700 tabular-nums">
+                  {classification.retryCount} · {classification.errorCode ?? 'None'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Rules / Prompt</dt>
+                <dd className="font-mono text-slate-700">
+                  {classification.rulesVersion ?? '—'} / {classification.promptVersion}
+                </dd>
+              </div>
+            </>
+          )}
+          {suggestion && (
+            <>
+              <div className="border-t border-slate-100 pt-2.5 flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Reply Model</dt>
+                <dd className="font-mono text-slate-700">
+                  {suggestion.responseModel ?? suggestion.modelName}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Reply Tokens</dt>
+                <dd className="font-mono text-slate-700 tabular-nums">
+                  {suggestion.inputTokens ?? '—'} in / {suggestion.outputTokens ?? '—'} out
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Reply Latency / Retries</dt>
+                <dd className="font-mono text-slate-700 tabular-nums">
+                  {suggestion.latencyMs !== null ? `${suggestion.latencyMs}ms` : '—'} ·{' '}
+                  {suggestion.retryCount}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-slate-500">Suggestion Version</dt>
+                <dd className="font-mono text-slate-700 tabular-nums">
+                  v{suggestion.suggestionVersion} ({suggestion.promptVersion})
+                </dd>
+              </div>
+            </>
+          )}
+        </dl>
+      )}
+    </section>
+  );
+}
+
+interface AdminAiClassificationCardProps {
+  ticketId: string;
+}
+
+export function AdminAiClassificationCard({ ticketId }: AdminAiClassificationCardProps) {
+  const state = useAdminTicketClassification(ticketId);
+  if (!state.isAdmin) return null;
+
+  return (
+    <div className="space-y-5">
+      <AdminAiClassificationSummaryCard state={state} />
+      <AdminAiOverrideCard state={state} />
+      <AdminAiHistoryCard state={state} />
+    </div>
   );
 }
